@@ -140,28 +140,21 @@ create_database() {
         echo "   ✅ Database '$DB_NAME' created"
     fi
     
-    # Enable extensions
-    psql -U "$DB_USER" -d "$DB_NAME" -c "CREATE EXTENSION IF NOT EXISTS vector;" &>/dev/null
-    psql -U "$DB_USER" -d "$DB_NAME" -c "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\";" &>/dev/null
-    echo "   ✅ Extensions enabled (vector, uuid-ossp)"
-    
-    # Create tables
-    if [ -f "$INSTALL_DIR/sql/02_create_tables.sql" ]; then
-        if psql -U "$DB_USER" -d "$DB_NAME" -f "$INSTALL_DIR/sql/02_create_tables.sql" &>/dev/null; then
-            echo "   ✅ Tables created (entities, observations, observations_archive)"
-        else
-            echo -e "${RED}❌ Failed to create database tables.${NC}" >&2
-            echo "   Run manually: psql -U \"$DB_USER\" -d \"$DB_NAME\" -f \"$INSTALL_DIR/sql/02_create_tables.sql\"" >&2
-            exit 1
-        fi
+    # Apply the schema, but only to an EMPTY database. sql/schema.sql is one
+    # pg_dump, not a migration: re-applying it over an existing install would
+    # fail half way. An existing install is left exactly as it is.
+    local existing
+    existing=$(psql -U "$DB_USER" -d "$DB_NAME" -tAc "SELECT to_regclass('public.observations') IS NOT NULL")
+    if [ "$existing" = "t" ]; then
+        echo "   ✅ Memory tables already exist: leaving the existing database untouched"
+    elif psql -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" -f "$INSTALL_DIR/sql/schema.sql" &>/dev/null; then
+        echo "   ✅ Schema applied (tables, views, vocabulary, RESTRICT foreign keys)"
+    else
+        echo -e "${RED}❌ Failed to apply the database schema.${NC}" >&2
+        echo "   Run manually to see the error: psql -v ON_ERROR_STOP=1 -U \"$DB_USER\" -d \"$DB_NAME\" -f \"$INSTALL_DIR/sql/schema.sql\"" >&2
+        exit 1
     fi
 
-    # Create unified view
-    if [ -f "$INSTALL_DIR/sql/03_create_views.sql" ]; then
-        psql -U "$DB_USER" -d "$DB_NAME" -f "$INSTALL_DIR/sql/03_create_views.sql" &>/dev/null
-        echo "   ✅ Views created (all_observations)"
-    fi
-    
     echo ""
 }
 

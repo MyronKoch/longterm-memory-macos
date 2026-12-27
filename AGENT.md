@@ -88,11 +88,10 @@ psql -d longterm_memory -c "SELECT extname FROM pg_extension WHERE extname = 've
 ```bash
 cd ~/Documents/GitHub/longterm-memory-macos
 
-# Run schema files in order
-psql -d longterm_memory -f sql/01_create_database.sql 2>/dev/null || true
-psql -d longterm_memory -f sql/02_create_tables.sql
-psql -d longterm_memory -f sql/03_create_views.sql
-psql -d longterm_memory -f sql/04_extended_tables.sql
+# One file creates everything, on an EMPTY database
+createdb longterm_memory
+psql -v ON_ERROR_STOP=1 -d longterm_memory -f sql/schema.sql
+psql -v ON_ERROR_STOP=1 -d longterm_memory -f sql/06_create_mcp_role.sql
 ```
 
 **Verify:** 

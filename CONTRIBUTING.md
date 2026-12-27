@@ -24,10 +24,7 @@ Apply the SQL to a disposable scratch database, never to a database containing m
 
 ```bash
 createdb longterm_memory_scratch
-psql -v ON_ERROR_STOP=1 -d longterm_memory_scratch -c 'CREATE EXTENSION IF NOT EXISTS vector;'
-psql -v ON_ERROR_STOP=1 -d longterm_memory_scratch -f sql/02_create_tables.sql
-psql -v ON_ERROR_STOP=1 -d longterm_memory_scratch -f sql/03_create_views.sql
-psql -v ON_ERROR_STOP=1 -d longterm_memory_scratch -f sql/04_extended_tables.sql
+psql -v ON_ERROR_STOP=1 -d longterm_memory_scratch -f sql/schema.sql
 psql -v ON_ERROR_STOP=1 -d longterm_memory_scratch -f sql/06_create_mcp_role.sql
 ```
 

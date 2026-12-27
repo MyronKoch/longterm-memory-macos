@@ -16,9 +16,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ./install.sh
 
 # Manual database setup (if needed)
-psql -U postgres -f sql/01_create_database.sql
-psql -U $USER -d longterm_memory -f sql/02_create_tables.sql
-psql -U $USER -d longterm_memory -f sql/03_create_views.sql
+createdb longterm_memory
+psql -v ON_ERROR_STOP=1 -d longterm_memory -f sql/schema.sql
+psql -v ON_ERROR_STOP=1 -d longterm_memory -f sql/06_create_mcp_role.sql
 ```
 
 ### Testing & Health
