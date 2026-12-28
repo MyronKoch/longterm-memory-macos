@@ -1,333 +1,277 @@
 #!/bin/bash
+#
+# Long-term memory for Claude Desktop - installer (macOS, Apple silicon).
+#
+# Safe to run more than once: every step checks first and skips what is already done.
+# It never deletes data, never overwrites an existing memory database, and never runs sudo.
+#
+#   ./install.sh            asks before starting
+#   ./install.sh --yes      no questions (for Claude to run)
+#
+# The last line printed is always either "INSTALL OK" or "INSTALL FAILED: <reason>".
+# Exit codes: 0 ok, 1 failed, 3 Homebrew is missing (install it first; see SETUP-FOR-CLAUDE.md).
 
-# Longterm Memory System - Complete Installer
-# Local semantic memory system for LLM applications on macOS
-# Version: 1.0.0
+set -euo pipefail
 
-set -e
+VERSION="4.0.0"
+INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-BOLD='\033[1m'
-NC='\033[0m'
+# Everything below can be overridden, which is how the test suite runs this script
+# against a throwaway database and a sandbox home folder.
+BREW="${LTM_BREW:-/opt/homebrew/bin/brew}"
+PG_BIN="${LTM_PG_BIN:-/opt/homebrew/opt/postgresql@17/bin}"
+PG_HOST="${LTM_PG_HOST:-127.0.0.1}"
+PG_PORT="${LTM_PG_PORT:-5432}"
+PG_SUPERUSER="${LTM_PG_SUPERUSER:-$(whoami)}"
+DB_NAME="${LONGTERM_MEMORY_DB:-longterm_memory}"
+EMBED_URL="${LTM_EMBED_URL:-http://127.0.0.1:11434/v1/embeddings}"
+EMBED_MODEL="${LTM_EMBED_MODEL:-embeddinggemma}"
+APP_DIR="$HOME/Library/Application Support/longterm-memory"
+CLAUDE_CONFIG="${LTM_CLAUDE_CONFIG:-$HOME/Library/Application Support/Claude/claude_desktop_config.json}"
+LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
+SKIP_BREW="${LTM_SKIP_BREW:-0}"        # 1 = do not install or start anything with Homebrew
+SKIP_LAUNCHD="${LTM_SKIP_LAUNCHD:-0}"  # 1 = write the LaunchAgent files but do not load them
 
-# Configuration
-SYSTEM_NAME="Longterm Memory System"
-VERSION="1.0.0"
-INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-POSTGRES_VERSION="17"
-PGVECTOR_VERSION="0.8.0"
-OLLAMA_MODEL="nomic-embed-text"
-DB_NAME="longterm_memory"
-DB_USER="$(whoami)"
-BREW_PREFIX=""
-PYTHON_PATH=""
+BIN="$APP_DIR/bin/longterm-memory-mcp"
+DATABASE_URL="postgresql://ltm_mcp@${PG_HOST}:${PG_PORT}/${DB_NAME}"
+STEP="starting"
 
-# Logo
-echo -e "${BLUE}${BOLD}"
-cat << "EOF"
-╔══════════════════════════════════════════════════════════════╗
-║              🧠 LONGTERM MEMORY SYSTEM v1.0                  ║
-║           Local Semantic Memory for LLM Apps                 ║
-╚══════════════════════════════════════════════════════════════╝
-EOF
-echo -e "${NC}"
+say()  { printf '%s\n' "$*"; }
+step() { STEP="$1"; printf '\n== %s\n' "$1"; }
+ok()   { printf '   ok: %s\n' "$*"; }
+fail() { trap - EXIT; printf '\nINSTALL FAILED: %s\n' "$*"; exit 1; }
 
-echo -e "${GREEN}🚀 Starting ${SYSTEM_NAME} installation...${NC}"
-echo "Prerequisites: macOS 12+, Homebrew, PostgreSQL 17, pgvector, Ollama"
-echo ""
+on_exit() {
+    local rc=$?
+    [ $rc -eq 0 ] || [ $rc -eq 3 ] && return
+    if [ "$STEP" = "confirming" ]; then
+        printf '\nINSTALL FAILED: not confirmed. Run it in Terminal, or with --yes\n'
+    else
+        printf '\nINSTALL FAILED: unexpected error during "%s" (exit %s)\n' "$STEP" "$rc"
+    fi
+}
+trap on_exit EXIT
 
-# Check if command exists
-command_exists() {
-    command -v "$1" >/dev/null 2>&1
+psql_owner() { "$PG_BIN/psql" -h "$PG_HOST" -p "$PG_PORT" -U "$PG_SUPERUSER" -v ON_ERROR_STOP=1 -qAt "$@"; }
+
+# ---------------------------------------------------------------------------
+check_mac() {
+    step "Checking this Mac"
+    [[ "$(uname -s)" == "Darwin" ]] || fail "this installer is for macOS only"
+    [[ "$(uname -m)" == "arm64" ]]  || fail "this version needs an Apple-silicon Mac (M1 or newer); this one is $(uname -m)"
+    local major; major="$(sw_vers -productVersion | cut -d. -f1)"
+    [ "$major" -ge 14 ] || fail "macOS 14 or newer is needed; this Mac has $(sw_vers -productVersion)"
+    local free_gb; free_gb="$(df -g "$HOME" | awk 'NR==2 {print $4}')"
+    [ "$free_gb" -ge 10 ] || fail "at least 10 GB of free disk space is needed; there is ${free_gb} GB"
+    ok "macOS $(sw_vers -productVersion), Apple silicon, ${free_gb} GB free"
 }
 
-# Check system compatibility
-check_system() {
-    echo -e "${BLUE}🔍 Checking system compatibility...${NC}"
-    
-    if [[ "$OSTYPE" != "darwin"* ]]; then
-        echo -e "${RED}❌ Error: This system is designed for macOS only${NC}"
-        exit 1
+check_homebrew() {
+    [ "$SKIP_BREW" = 1 ] && return 0
+    step "Checking Homebrew"
+    if [ ! -x "$BREW" ]; then
+        printf '\nINSTALL NEEDS HOMEBREW: install Homebrew first (https://brew.sh), then run this again.\n'
+        exit 3
     fi
-    
-    ARCH=$(uname -m)
-    echo "   ✅ macOS detected (Architecture: $ARCH)"
-    
-    if ! command_exists brew; then
-        echo -e "${YELLOW}⚠️  Homebrew not found. Installing...${NC}"
-        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-    else
-        echo "   ✅ Homebrew found"
-    fi
+    ok "$("$BREW" --version | head -1)"
+}
 
-    BREW_PREFIX="$(brew --prefix 2>/dev/null || true)"
-    if [ -z "$BREW_PREFIX" ]; then
-        if [ "$ARCH" = "arm64" ]; then
-            BREW_PREFIX="/opt/homebrew"
+install_packages() {
+    [ "$SKIP_BREW" = 1 ] && return 0
+    step "Installing the database and the search engine (a few minutes)"
+    local pkg
+    for pkg in postgresql@17 pgvector ollama; do
+        if "$BREW" list --versions "$pkg" >/dev/null 2>&1; then
+            ok "$pkg already installed"
         else
-            BREW_PREFIX="/usr/local"
+            "$BREW" install "$pkg" || fail "Homebrew could not install $pkg"
+            ok "$pkg installed"
         fi
+    done
+
+    # Port 5432 already in use by something that is NOT Homebrew's postgresql@17 means
+    # another database (Postgres.app, another version). Never fight it: stop and explain.
+    if ! "$BREW" services list | grep -qE '^postgresql@17[[:space:]]+started' \
+       && lsof -nP -iTCP:"$PG_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+        fail "another database is already running on port $PG_PORT; ask whoever set up this Mac before continuing"
     fi
-    
-    echo ""
+    "$BREW" services start postgresql@17 >/dev/null 2>&1 || true
+    "$BREW" services start ollama >/dev/null 2>&1 || true
 }
 
-# Install PostgreSQL
-install_postgresql() {
-    echo -e "${BLUE}🐘 Installing PostgreSQL ${POSTGRES_VERSION}...${NC}"
-    
-    if brew list postgresql@${POSTGRES_VERSION} &>/dev/null; then
-        echo "   ✅ PostgreSQL ${POSTGRES_VERSION} already installed"
-    else
-        brew install postgresql@${POSTGRES_VERSION}
-    fi
-    
-    if brew list pgvector &>/dev/null; then
-        echo "   ✅ pgvector already installed"
-    else
-        brew install pgvector
-    fi
+wait_for_services() {
+    step "Waiting for the database and the search engine to start"
+    local i
+    for i in $(seq 1 30); do
+        "$PG_BIN/pg_isready" -h "$PG_HOST" -p "$PG_PORT" -q && break
+        sleep 1
+    done
+    "$PG_BIN/pg_isready" -h "$PG_HOST" -p "$PG_PORT" -q || fail "the database did not start within 30 seconds"
+    ok "database is accepting connections"
 
-    # Start PostgreSQL
-    brew services start postgresql@${POSTGRES_VERSION}
-    sleep 3
-    
-    # Add to PATH
-    if ! grep -q "postgresql@${POSTGRES_VERSION}" ~/.zshrc 2>/dev/null; then
-        echo "export PATH=\"$BREW_PREFIX/opt/postgresql@${POSTGRES_VERSION}/bin:\$PATH\"" >> ~/.zshrc
+    [ "$SKIP_BREW" = 1 ] && return 0
+    for i in $(seq 1 30); do
+        curl -fsS -m 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1 && break
+        sleep 1
+    done
+    curl -fsS -m 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1 || fail "the search engine (Ollama) did not start within 30 seconds"
+    if /opt/homebrew/bin/ollama list 2>/dev/null | grep -q "^${EMBED_MODEL}"; then
+        ok "search model $EMBED_MODEL already downloaded"
+    else
+        say "   downloading the search model $EMBED_MODEL (about 620 MB)..."
+        /opt/homebrew/bin/ollama pull "$EMBED_MODEL" || fail "could not download the search model $EMBED_MODEL"
+        ok "search model downloaded"
     fi
-    export PATH="$BREW_PREFIX/opt/postgresql@${POSTGRES_VERSION}/bin:$PATH"
-    
-    echo "   ✅ PostgreSQL ${POSTGRES_VERSION} installed and running"
-    echo ""
 }
 
-# Install Ollama
-install_ollama() {
-    echo -e "${BLUE}🤖 Installing Ollama...${NC}"
-    
-    if command_exists ollama; then
-        echo "   ✅ Ollama already installed"
-    else
-        brew install ollama
-    fi
-    
-    # Start Ollama
-    brew services start ollama
-    sleep 2
-    
-    # Pull nomic-embed-text model
-    echo "   📦 Pulling ${OLLAMA_MODEL} model (274MB)..."
-    ollama pull ${OLLAMA_MODEL}
-    
-    echo "   ✅ Ollama installed with ${OLLAMA_MODEL}"
-    echo ""
-}
-
-# Create database
 create_database() {
-    echo -e "${BLUE}💾 Creating database...${NC}"
-    
-    # Check if database exists
-    if psql -U "$DB_USER" -lqt | cut -d \| -f 1 | grep -qw "$DB_NAME"; then
-        echo "   ✅ Database '$DB_NAME' already exists"
+    step "Creating the memory database"
+    if [ "$(psql_owner -d postgres -c "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME'")" = "1" ]; then
+        ok "database $DB_NAME exists"
     else
-        createdb -U "$DB_USER" "$DB_NAME"
-        echo "   ✅ Database '$DB_NAME' created"
-    fi
-    
-    # Apply the schema, but only to an EMPTY database. sql/schema.sql is one
-    # pg_dump, not a migration: re-applying it over an existing install would
-    # fail half way. An existing install is left exactly as it is.
-    local existing
-    existing=$(psql -U "$DB_USER" -d "$DB_NAME" -tAc "SELECT to_regclass('public.observations') IS NOT NULL")
-    if [ "$existing" = "t" ]; then
-        echo "   ✅ Memory tables already exist: leaving the existing database untouched"
-    elif psql -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" -f "$INSTALL_DIR/sql/schema.sql" &>/dev/null; then
-        echo "   ✅ Schema applied (tables, views, vocabulary, RESTRICT foreign keys)"
-    else
-        echo -e "${RED}❌ Failed to apply the database schema.${NC}" >&2
-        echo "   Run manually to see the error: psql -v ON_ERROR_STOP=1 -U \"$DB_USER\" -d \"$DB_NAME\" -f \"$INSTALL_DIR/sql/schema.sql\"" >&2
-        exit 1
+        "$PG_BIN/createdb" -h "$PG_HOST" -p "$PG_PORT" -U "$PG_SUPERUSER" "$DB_NAME" || fail "could not create database $DB_NAME"
+        ok "database $DB_NAME created"
     fi
 
-    echo ""
+    local has_tables kit_version
+    has_tables="$(psql_owner -d "$DB_NAME" -c "SELECT to_regclass('public.observations') IS NOT NULL")"
+    if [ "$has_tables" = "f" ]; then
+        psql_owner -d "$DB_NAME" -f "$INSTALL_DIR/sql/schema.sql" >/dev/null || fail "could not create the memory tables"
+        ok "memory tables created"
+    else
+        # Two queries, not one: Postgres resolves every table a query names before running
+        # it, so "schema_version exists AND has kit_1" errors when the table is missing.
+        kit_version="f"
+        if [ "$(psql_owner -d "$DB_NAME" -c "SELECT to_regclass('public.schema_version') IS NOT NULL")" = "t" ]; then
+            kit_version="$(psql_owner -d "$DB_NAME" -c "SELECT EXISTS (SELECT 1 FROM schema_version WHERE version = 'kit_1')")"
+        fi
+        # An older layout is someone's real memories in a shape this version does not
+        # know. Leave it exactly as it is.
+        [ "$kit_version" = "t" ] || fail "an older memory database ($DB_NAME) already exists on this Mac; it was left untouched. Upgrading older versions is not supported yet"
+        ok "memory tables already exist (left untouched)"
+    fi
+
+    psql_owner -d "$DB_NAME" -f "$INSTALL_DIR/sql/06_create_mcp_role.sql" >/dev/null || fail "could not create the restricted database account"
+    # The role file ships a placeholder password. Replace it with a random one nobody
+    # keeps: Homebrew's PostgreSQL trusts local connections, so the memory server never
+    # sends a password, and what protects the memories is what this role is ALLOWED to
+    # do (it cannot delete, truncate or change the schema), not a secret.
+    psql_owner -d "$DB_NAME" -c "ALTER ROLE ltm_mcp PASSWORD '$(openssl rand -hex 24)'" >/dev/null
+    [ "$(psql_owner -d "$DB_NAME" -c "SELECT has_table_privilege('ltm_mcp','public.observations','DELETE')")" = "f" ] \
+        || fail "the restricted account can delete memories; refusing to continue"
+    ok "restricted account ready (it cannot delete memories)"
 }
 
-# Setup LaunchAgents
-setup_launchagents() {
-    echo -e "${BLUE}⏰ Setting up background services...${NC}"
-    
-    LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
+install_files() {
+    step "Installing the memory server"
+    local src=""
+    if [ -x "$INSTALL_DIR/bin/longterm-memory-mcp" ]; then
+        src="$INSTALL_DIR/bin/longterm-memory-mcp"                 # release download
+    elif [ -x "$INSTALL_DIR/pg-memory-mcp/dist/longterm-memory-mcp" ]; then
+        src="$INSTALL_DIR/pg-memory-mcp/dist/longterm-memory-mcp"  # developer build
+    else
+        fail "the memory server program is missing from this download (expected bin/longterm-memory-mcp)"
+    fi
+    mkdir -p "$APP_DIR/bin" "$APP_DIR/backups" "$APP_DIR/scripts" "$HOME/Library/Logs"
+    cp "$src" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN"
+    cp "$INSTALL_DIR/scripts/backup_longterm_memory.sh" "$APP_DIR/scripts/"
+    ok "installed to $APP_DIR"
+}
+
+write_agent() {
+    # $1 label, $2 ProgramArguments XML, $3 schedule XML
+    local label="$1" plist="$LAUNCH_AGENTS_DIR/$1.plist"
+    cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$label</string>
+    <key>ProgramArguments</key>
+    <array>
+$2
+    </array>
+$3
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>DATABASE_URL</key><string>$DATABASE_URL</string>
+        <key>LTM_EMBED_URL</key><string>$EMBED_URL</string>
+        <key>LTM_EMBED_MODEL</key><string>$EMBED_MODEL</string>
+        <key>LONGTERM_MEMORY_DB</key><string>$DB_NAME</string>
+        <key>LONGTERM_MEMORY_PORT</key><string>$PG_PORT</string>
+    </dict>
+    <key>StandardOutPath</key><string>$HOME/Library/Logs/$label.log</string>
+    <key>StandardErrorPath</key><string>$HOME/Library/Logs/$label.log</string>
+</dict>
+</plist>
+EOF
+    plutil -lint "$plist" >/dev/null || fail "wrote an invalid background-job file: $plist"
+    if [ "$SKIP_LAUNCHD" != 1 ]; then
+        launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
+        launchctl bootstrap "gui/$(id -u)" "$plist" || fail "could not start the background job $label"
+    fi
+}
+
+setup_background_jobs() {
+    step "Setting up daily backups and search upkeep"
     mkdir -p "$LAUNCH_AGENTS_DIR"
-    
-    # Backup LaunchAgent
-    cat > "$LAUNCH_AGENTS_DIR/com.longtermmemory.backup.plist" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.longtermmemory.backup</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/bin/bash</string>
-        <string>$INSTALL_DIR/scripts/backup_longterm_memory.sh</string>
-    </array>
-    <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key>
-        <integer>3</integer>
-        <key>Minute</key>
-        <integer>0</integer>
-    </dict>
-    <key>StandardOutPath</key>
-    <string>$HOME/Library/Logs/longterm-memory-backup.log</string>
-    <key>StandardErrorPath</key>
-    <string>$HOME/Library/Logs/longterm-memory-backup.error.log</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>LONGTERM_MEMORY_DB</key>
-        <string>$DB_NAME</string>
-        <key>LONGTERM_MEMORY_USER</key>
-        <string>$DB_USER</string>
-    </dict>
-</dict>
-</plist>
-EOF
-    
-    # Embeddings LaunchAgent
-    cat > "$LAUNCH_AGENTS_DIR/com.longtermmemory.embeddings.plist" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.longtermmemory.embeddings</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$PYTHON_PATH</string>
-        <string>$INSTALL_DIR/scripts/ollama_embeddings.py</string>
-        <string>embed</string>
-    </array>
-    <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key>
-        <integer>4</integer>
-        <key>Minute</key>
-        <integer>0</integer>
-    </dict>
-    <key>StandardOutPath</key>
-    <string>$HOME/Library/Logs/longterm-memory-embeddings.log</string>
-    <key>StandardErrorPath</key>
-    <string>$HOME/Library/Logs/longterm-memory-embeddings.error.log</string>
-    <key>WorkingDirectory</key>
-    <string>$INSTALL_DIR/scripts</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>$BREW_PREFIX/bin:/usr/local/bin:/usr/bin:/bin</string>
-        <key>LONGTERM_MEMORY_DB</key>
-        <string>$DB_NAME</string>
-        <key>LONGTERM_MEMORY_USER</key>
-        <string>$DB_USER</string>
-    </dict>
-</dict>
-</plist>
-EOF
-    
-    # Load LaunchAgents
-    launchctl load "$LAUNCH_AGENTS_DIR/com.longtermmemory.backup.plist" 2>/dev/null || true
-    launchctl load "$LAUNCH_AGENTS_DIR/com.longtermmemory.embeddings.plist" 2>/dev/null || true
-    
-    echo "   ✅ Backup agent installed (runs daily at 3:00 AM)"
-    echo "   ✅ Embeddings agent installed (runs daily at 4:00 AM)"
-    echo ""
+    write_agent "com.longtermmemory.backup" \
+"        <string>/bin/bash</string>
+        <string>$APP_DIR/scripts/backup_longterm_memory.sh</string>" \
+"    <key>StartCalendarInterval</key>
+    <dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>0</integer></dict>"
+    write_agent "com.longtermmemory.embeddings" \
+"        <string>$BIN</string>
+        <string>embed-backlog</string>" \
+"    <key>StartInterval</key><integer>3600</integer>
+    <key>RunAtLoad</key><true/>"
+    ok "backups daily at 3:00, kept 14 days; search upkeep hourly"
 }
 
-# Setup MCP config
-setup_mcp() {
-    echo -e "${BLUE}🔌 MCP Server Configuration...${NC}"
-    
-    CLAUDE_CONFIG="$HOME/.claude.json"
-    
-    echo ""
-    echo -e "${YELLOW}📝 To enable MCP integration with Claude Desktop:${NC}"
-    echo ""
-    echo "1. Open Claude Desktop"
-    echo "2. Go to Settings > Developer"
-    echo "3. Edit 'claude_desktop_config.json' and add:"
-    echo ""
-    echo -e "${BLUE}{"
-    echo "  \"mcpServers\": {"
-    echo "    \"longterm-memory\": {"
-    echo "      \"command\": \"uvx\"," 
-    echo "      \"args\": [\"postgres-mcp\"],"
-    echo "      \"env\": {"
-    echo "        \"POSTGRES_CONNECTION_STRING\": \"postgresql://$DB_USER@localhost:5432/$DB_NAME\""
-    echo "      }"
-    echo "    }"
-    echo "  }"
-    echo -e "}${NC}"
-    echo ""
-    echo "4. Restart Claude Desktop"
-    echo ""
-}
-
-# Install Python dependencies
-install_python_deps() {
-    echo -e "${BLUE}🐍 Installing Python dependencies...${NC}"
-    
-    if ! command_exists python3; then
-        echo -e "${RED}❌ Python 3 not found. Please install Python 3.${NC}"
-        exit 1
-    fi
-    
-    PYTHON_PATH="$(command -v python3)"
-
-    if pip3 install psycopg2-binary --break-system-packages --quiet 2>/dev/null; then
-        echo "   ✅ psycopg2-binary installed"
+connect_claude_desktop() {
+    step "Connecting Claude Desktop"
+    [ -d /Applications/Claude.app ] || say "   note: Claude Desktop is not in /Applications yet; the connection is saved for when it is installed"
+    mkdir -p "$(dirname "$CLAUDE_CONFIG")" "$APP_DIR/backups"
+    if [ -f "$CLAUDE_CONFIG" ]; then
+        cp "$CLAUDE_CONFIG" "$APP_DIR/backups/claude_desktop_config.$(date +%Y%m%d-%H%M%S).json"
     else
-        echo -e "${YELLOW}⚠️  Failed to install psycopg2-binary.${NC}" >&2
-        echo "   Install it manually: pip3 install psycopg2-binary --break-system-packages" >&2
+        printf '{}\n' > "$CLAUDE_CONFIG"
     fi
-
-    if pip3 install -r "$INSTALL_DIR/dashboard/requirements.txt" --break-system-packages --quiet 2>/dev/null; then
-        echo "   ✅ Dashboard dependencies installed"
-    else
-        echo -e "${YELLOW}⚠️  Failed to install dashboard dependencies.${NC}" >&2
-        echo "   Install them manually: pip3 install -r \"$INSTALL_DIR/dashboard/requirements.txt\" --break-system-packages" >&2
-    fi
-    echo ""
+    plutil -extract mcpServers raw "$CLAUDE_CONFIG" >/dev/null 2>&1 \
+        || plutil -insert mcpServers -json '{}' "$CLAUDE_CONFIG" \
+        || fail "could not read Claude Desktop's settings file ($CLAUDE_CONFIG); it was backed up and left unchanged"
+    local entry
+    entry=$(printf '{"command":"%s","args":[],"env":{"DATABASE_URL":"%s","LTM_EMBED_URL":"%s","LTM_EMBED_MODEL":"%s"}}' \
+        "$BIN" "$DATABASE_URL" "$EMBED_URL" "$EMBED_MODEL")
+    plutil -replace mcpServers.longterm-memory -json "$entry" "$CLAUDE_CONFIG" || fail "could not add memory to Claude Desktop's settings"
+    [ "$(plutil -extract mcpServers.longterm-memory.command raw "$CLAUDE_CONFIG")" = "$BIN" ] \
+        || fail "Claude Desktop's settings did not keep the memory entry"
+    ok "Claude Desktop will load the memory tools the next time it starts"
 }
 
-# Run health check
-run_health_check() {
-    echo -e "${BLUE}🏥 Running health check...${NC}"
-    echo ""
-    
-    if [ -f "$INSTALL_DIR/scripts/health_check.sh" ]; then
-        export LONGTERM_MEMORY_DB="$DB_NAME"
-        export LONGTERM_MEMORY_USER="$DB_USER"
-        bash "$INSTALL_DIR/scripts/health_check.sh"
-    fi
+run_selftest() {
+    step "Testing everything together"
+    # Judge the self-test by its final line, never by its exit code alone: a server binary
+    # that does not know the word "selftest" starts as a normal MCP server instead, reads
+    # an empty stdin and exits 0 having tested nothing (caught in the sandbox test).
+    local out
+    out="$(DATABASE_URL="$DATABASE_URL" LTM_EMBED_URL="$EMBED_URL" LTM_EMBED_MODEL="$EMBED_MODEL" "$BIN" selftest </dev/null 2>&1)" || true
+    printf '%s\n' "$out" | sed 's/^/   /'
+    [ "$(printf '%s\n' "$out" | tail -1)" = "SELFTEST OK" ] || fail "the self-test did not pass (see the lines above)"
 }
 
-# Main installation
 main() {
-    echo -e "${BLUE}📋 Installation includes:${NC}"
-    echo "   • PostgreSQL 17 + pgvector 0.8.0"
-    echo "   • Ollama + nomic-embed-text model"
-    echo "   • Database with semantic search"
-    echo "   • Background automation (backups + embeddings)"
-    echo "   • MCP server integration for Claude"
-    echo ""
-    
-    if [[ "${LONGTERM_MEMORY_ASSUME_YES:-}" == "1" ]]; then
+    say "Long-term memory for Claude Desktop, installer $VERSION"
+    say "This installs: a local database (PostgreSQL 17 + pgvector), a local search engine"
+    say "(Ollama + $EMBED_MODEL), the memory server for Claude Desktop, daily backups."
+    say "Everything stays on this Mac."
+    say ""
+
+    STEP="confirming"
+    local yes_flag=0
+    [[ "${1:-}" == "--yes" ]] && yes_flag=1
+
+    if [[ "${LONGTERM_MEMORY_ASSUME_YES:-}" == "1" || "${yes_flag:-0}" == "1" ]]; then
         REPLY="y"
     elif [[ -t 0 ]]; then
         read -p "Continue with installation? (y/N): " -n 1 -r
@@ -344,40 +288,29 @@ main() {
         echo "Download and run install.sh directly, or set LONGTERM_MEMORY_ASSUME_YES=1 to confirm non-interactively." >&2
         exit 1
     fi
-    
+
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-        echo -e "${YELLOW}Installation cancelled${NC}"
+        say "Installation cancelled. Nothing was changed."
+        trap - EXIT
         exit 0
     fi
-    
-    echo ""
-    
-    # Run installation steps
-    check_system
-    install_postgresql
-    install_ollama
-    install_python_deps
+
+    check_mac
+    check_homebrew
+    install_packages
+    wait_for_services
     create_database
-    setup_launchagents
-    setup_mcp
-    run_health_check
-    
-    # Final message
-    echo ""
-    echo -e "${GREEN}${BOLD}╔══════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${GREEN}${BOLD}║           ✨ INSTALLATION COMPLETE! ✨                       ║${NC}"
-    echo -e "${GREEN}${BOLD}╚══════════════════════════════════════════════════════════════╝${NC}"
-    echo ""
-    echo -e "${GREEN}🎉 Longterm Memory System is ready to use!${NC}"
-    echo ""
-    echo -e "${BLUE}📚 Next steps:${NC}"
-    echo "   1. Follow MCP setup instructions above to connect Claude Desktop"
-    echo "   2. Scripts are ready in: $INSTALL_DIR/scripts/"
-    echo "   3. View logs: tail -f ~/Library/Logs/longterm-memory-*.log"
-    echo ""
-    echo -e "${BLUE}📖 Documentation:${NC} $INSTALL_DIR/README.md"
-    echo ""
+    install_files
+    setup_background_jobs
+    connect_claude_desktop
+    run_selftest
+
+    trap - EXIT
+    printf '\nNext: quit and reopen Claude Desktop, then ask Claude what it can remember.\n'
+    printf '\nINSTALL OK\n'
 }
+
+RED=""; NC=""
 
 # Run main when executed, but not when sourced.
 # BASH_SOURCE[0] is UNSET when the script is piped to bash (curl ... | bash), so a bare
