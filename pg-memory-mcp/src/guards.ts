@@ -1,21 +1,17 @@
 /**
- * guards.ts - SQL guard predicates for the `query`, `mutate` and `sql` tools.
+ * guards.ts - SQL guard predicates for the `query` and `mutate` tools, plus the two
+ * guards on `remember` (excluded folders, writer stamping).
  *
- * EXTRACTED FROM index.ts 2026-08-31 so they can be TESTED. They were previously
- * private to a 440-line module with no test surface, which is how three bypasses
- * lived here undetected - each one a regex that reads correctly and is wrong.
+ * They live in their own module so they can be TESTED. Three bypasses once lived in
+ * guards like these undetected - each one a regex that reads correctly and is wrong.
  *
- * THESE ARE A DENY-LIST, NOT A BOUNDARY. The boundary is the database ROLE: the
- * MCP connection should reach this data as the least-privilege `ltm_mcp` role from
- * sql/06_create_mcp_role.sql, precisely because guards in application code are one
- * clever statement away from
- * being wrong. Three holes were found here in ten minutes by someone not trying
- * hard. Assume a fourth. Treat this file as blast-radius reduction, never as a
- * gate you can lean on.
+ * THESE ARE A DENY-LIST, NOT A BOUNDARY. The boundary is the database ROLE (ltm_mcp:
+ * no DELETE, no TRUNCATE, no DDL), precisely because guards in application code are one
+ * clever statement away from being wrong. Assume a fourth hole. Treat this file as
+ * blast-radius reduction, never as a gate you can lean on.
  *
- * THE THREE BYPASSES (found 2026-08-31 during a security audit of this repo;
- * all three confirmed EXECUTABLE against PostgreSQL 17 on a
- * throwaway database, not merely matched against a regex):
+ * THE THREE BYPASSES (each confirmed EXECUTABLE against PostgreSQL 17 on a throwaway
+ * database, not merely matched against a regex):
  *
  *   BYPASS 1 - COMMENTS WELD TOKENS.  `DROP/**''/TABLE t` stripped to "DROPTABLE t",
  *     which /\bdrop\b/ does not match. Postgres executes it and the table is gone.
@@ -44,9 +40,8 @@
  *
  * The old guards ran a comment-stripping regex and then indexOf(';') over the raw text, which
  * is not SQL-aware: a semicolon INSIDE a string literal counted as a statement separator, so a
- * single valid INSERT whose text contained ';' was rejected as "multi-statement", which breaks
- * any observation whose text happens to contain a semicolon. Scanning with literal state
- * fixes that class.
+ * single valid INSERT whose text contained ';' was rejected as "multi-statement". Scanning
+ * with literal state fixes that class.
  */
 export function stripLiteralsAndComments(sql: string): string {
   let out = '';
@@ -113,8 +108,7 @@ export function normalizeSql(sql: string): string {
  * The old check was `normalized.startsWith(op)`, which rejected every CTE because it leads
  * with `with`. That mattered: attributing an observation to an entity in ONE atomic statement
  * requires exactly this shape, so the guard was forcing writers into two round-trips (upsert
- * the entity, then insert) with no transaction around them. Found by running it, not by
- * reading the guard.
+ * the entity, then insert) with no transaction around them.
  */
 export function isRowWritingStatement(normalized: string): boolean {
   if (/^(insert|update|delete)\b/.test(normalized)) return true;
@@ -122,7 +116,11 @@ export function isRowWritingStatement(normalized: string): boolean {
   return /^with\b/.test(normalized) && /\b(insert\s+into|update\s+\S+\s+set|delete\s+from)\b/.test(normalized);
 }
 
-/** Destructive DDL the `sql` tool refuses. Deny-list; see the file header. */
+/**
+ * Destructive DDL. No tool in this server runs schema statements (there is no general
+ * `sql` tool, on purpose), so nothing calls this today. It stays, tested, so that a
+ * future tool that accepts wider SQL starts from a guard whose known bypasses are closed.
+ */
 const BLOCKED_DDL = [/\bdrop\b/, /\btruncate\b/, /\balter\s+role\b/, /\balter\s+user\b/, /\bgrant\b/, /\brevoke\b/, /\bcopy\b/];
 
 export function isDDLBlocked(sql: string): boolean {
@@ -140,4 +138,79 @@ export function isUnqualifiedWrite(sql: string): boolean {
   const m = WRITE_TOKEN.exec(normalized);
   if (!m) return false;
   return !/\bwhere\b/.test(normalized.slice(m.index + m[0].length));
+}
+
+/**
+ * An INSERT that targets `observations`, anywhere in the statement (a data-modifying
+ * CTE included). The `mutate` tool refuses these: new memories go through `remember`,
+ * which owns the entity counter, the vocabulary and the 800-char cap.
+ *
+ * WHY THIS IS A GUARD AND NOT A NOTE. A tool description that says "use remember
+ * instead" is not enough: a caller following an old recipe still wrote rows here with a
+ * source outside the vocabulary, empty metadata and no counter bump, some over the
+ * 800-char cap.
+ *
+ * A quoted target normalizes to `""` (literals are stripped before matching), so a quoted
+ * table name is refused too rather than waved through. `observations_archive` is NOT
+ * matched: `_` is a word character, so there is no \b after `observations`.
+ */
+const OBSERVATION_INSERT = /\binsert\s+into\s+(?:public\s*\.\s*)?(?:observations\b|"")/;
+
+export function isObservationInsert(normalized: string): boolean {
+  return OBSERVATION_INSERT.test(normalized);
+}
+
+/**
+ * Folders whose conversations must stay out of memory.
+ *
+ * Some hosts start this server in the folder the conversation is about, so process.cwd()
+ * says which folder that is. A user can list folders (a health folder, a client's
+ * folder) and `remember` refuses to save anything while the server runs inside one.
+ *
+ * LTM_EXCLUDED_FOLDERS: colon-separated, default empty (nothing excluded). Each entry is
+ * a path or the tail of one, compared case-insensitively by whole path segments:
+ * "Documents/health" matches /Users/ana/Documents/health and anything inside it, but
+ * not /Users/ana/Documents/health-club. A leading "~" is ignored.
+ */
+export function parseExcludedFolders(raw: string | null | undefined): string[] {
+  return (raw ?? '').split(':').map((f) => f.trim()).filter((f) => pathSegs(f).length > 0);
+}
+
+export const EXCLUDED_FOLDERS: readonly string[] = parseExcludedFolders(process.env.LTM_EXCLUDED_FOLDERS);
+
+function pathSegs(p: string): string[] {
+  return p.replace(/\\/g, '/').toLowerCase().split('/').filter((seg) => seg && seg !== '~');
+}
+
+/** True when `cwd` is an excluded folder or anywhere inside one. */
+export function isExcludedCwd(cwd: string | null | undefined, folders: readonly string[] = EXCLUDED_FOLDERS): boolean {
+  if (!cwd) return false;
+  const s = pathSegs(cwd);
+  return folders.map(pathSegs).some((ex) => {
+    if (ex.length === 0) return false; // an empty entry would match every folder
+    for (let i = 0; i + ex.length <= s.length; i++) if (ex.every((e, j) => s[i + j] === e)) return true;
+    return false;
+  });
+}
+
+/**
+ * WHO WROTE A MEMORY MUST NOT BE SOMETHING THE CALLER CHOOSES. `remember` accepts
+ * free-form metadata, so a caller could otherwise send `writer_id: "the user"` and forge
+ * the label a reader later trusts. The server sets writer_id itself, from the folder it
+ * runs in, and keeps any caller-supplied value only as `claimed_writer_id`, so nothing is
+ * lost and nothing passes as verified.
+ */
+/** The remember tool's metadata: free-form JSON by contract, plus the two keys this guard owns. */
+export interface RememberMetadata {
+  [key: string]: unknown;
+  writer_id?: unknown;
+  claimed_writer_id?: unknown;
+}
+
+export function stampWriter(metadata: RememberMetadata | undefined, cwd: string): RememberMetadata {
+  const folder = cwd.replace(/\\/g, '/').split('/').filter(Boolean).pop() || 'unknown';
+  const out: RememberMetadata = { ...(metadata ?? {}) };
+  if ('writer_id' in out && out.writer_id !== `mcp:${folder}`) out.claimed_writer_id = out.writer_id;
+  out.writer_id = `mcp:${folder}`;
+  return out;
 }
