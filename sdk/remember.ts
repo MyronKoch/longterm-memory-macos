@@ -16,9 +16,9 @@
 
 import { createHash } from 'node:crypto';
 import { normalizeSource, normalizeType, SOURCES, TYPES, type MemorySource, type MemoryType } from './vocab';
-import { embed, EMBED_DIM, EMBED_MODEL } from './embed';
+import { embed, embedModel, EMBED_DIM } from './embed';
 
-export { EMBED_DIM, EMBED_MODEL } from './embed';
+export { EMBED_DIM, embedModel } from './embed';
 
 /**
  * Minimal database interface: run a parameterized statement, get rows back.
@@ -165,7 +165,7 @@ async function insertObservation(
       p.entityId, p.text, p.source, p.type,
       p.importance, p.tags, p.metadata, p.hash,
       p.vector ? `[${p.vector.join(',')}]` : null,
-      p.vector ? EMBED_MODEL : null, p.vector ? EMBED_DIM : null, p.vector ? new Date() : null,
+      p.vector ? embedModel() : null, p.vector ? EMBED_DIM : null, p.vector ? new Date() : null,
     ]
   );
 
