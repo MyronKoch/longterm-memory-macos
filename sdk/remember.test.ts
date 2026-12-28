@@ -9,7 +9,7 @@
  * Without one they SKIP LOUDLY rather than fail or pass.
  */
 import { it, expect } from 'bun:test';
-import { remember, bunRunner, RememberError, contentHash, normalizeForHash, MAX_TEXT_LENGTH, EMBED_MODEL } from './remember';
+import { remember, bunRunner, RememberError, contentHash, normalizeForHash, MAX_TEXT_LENGTH, embedModel } from './remember';
 import { pg, dbDescribe, inRollback, uniqueName } from './testdb';
 
 dbDescribe('remember() - entity enforcement (the load-bearing rule)', () => {
@@ -141,7 +141,7 @@ dbDescribe('remember() - embedding policy', () => {
       const [row] = await tx`SELECT embedding, embedding_model, embedding_dim FROM observations WHERE id = ${r.id}`;
       if (r.embeddingState === 'inline') {
         expect(row.embedding).not.toBeNull();
-        expect(row.embedding_model).toBe(EMBED_MODEL); // vector-space provenance: the configured model
+        expect(row.embedding_model).toBe(embedModel()); // vector-space provenance: the configured model
         expect(row.embedding_dim).toBe(768);
       } else {
         expect(row.embedding).toBeNull();

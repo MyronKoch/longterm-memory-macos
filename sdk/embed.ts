@@ -14,8 +14,17 @@
  * The vector column is vector(768), so the model must produce 768 dimensions.
  */
 
-export const EMBED_URL = process.env.LTM_EMBED_URL || 'http://127.0.0.1:11434/v1/embeddings';
-export const EMBED_MODEL = process.env.LTM_EMBED_MODEL || 'embeddinggemma';
+export const DEFAULT_EMBED_URL = 'http://127.0.0.1:11434/v1/embeddings';
+export const DEFAULT_EMBED_MODEL = 'embeddinggemma';
+
+// Read at CALL time, not import time: a long-running process sees one value either way,
+// and a test can point the SDK at a stub server it started on a random port.
+export function embedUrl(): string {
+  return process.env.LTM_EMBED_URL || DEFAULT_EMBED_URL;
+}
+export function embedModel(): string {
+  return process.env.LTM_EMBED_MODEL || DEFAULT_EMBED_MODEL;
+}
 export const EMBED_DIM = 768;
 /** A write or a search must not hang on a model that is still loading or not running. */
 export const EMBED_TIMEOUT_MS = 3000;
@@ -30,10 +39,10 @@ export const EMBED_TIMEOUT_MS = 3000;
  */
 export async function embed(text: string): Promise<number[] | null> {
   try {
-    const r = await fetch(EMBED_URL, {
+    const r = await fetch(embedUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ input: text, model: EMBED_MODEL }),
+      body: JSON.stringify({ input: text, model: embedModel() }),
       signal: AbortSignal.timeout(EMBED_TIMEOUT_MS),
     });
     if (!r.ok) return null;

@@ -121,10 +121,65 @@ embeddinggemma-300m):
   a `DELETE` through `mutate` was refused by the database ("permission denied"); `forget` hid the row
   from `search_memory` while `query` showed it still present and flagged.
 
+## Command-line subcommands (same binary)
+
+`dist/longterm-memory-mcp` with no argument is the MCP server, unchanged. With an argument it is a
+one-shot tool, so the installer and a scheduled job need nothing but the one binary.
+
+- **`embed-backlog [--limit N]`** (default 200) embeds active memories whose embedding is NULL, oldest
+  first, in batches of 25, and writes the four embedding columns. Forgotten memories are skipped and
+  not counted. It prints one line and stores the same line in
+  `~/Library/Application Support/longterm-memory/embed.status`:
+  - `OK embedded=N failed=N remaining=N`, exit 0;
+  - `SKIP embedder unreachable remaining=N`, exit 0, when the embedding service does not answer one
+    probe (nothing is attempted, so a service that is not running yet raises no alarm);
+  - `FAIL <message>`, exit 1, for a database or argument error.
+  The core is `sdk/backlog.ts`, so it is tested without the binary.
+- **`selftest`** prints `PASS` or `FAIL <reason>` for: database reachable (with current_user), schema
+  present (`schema_version` has `kit_1`), the role cannot DELETE, the embedder returns exactly 768
+  numbers, and search runs. Then `SELFTEST OK` (exit 0) or `SELFTEST FAILED` (exit 1).
+- **`--version`** prints the version from `pg-memory-mcp/package.json`. The file is imported and the
+  bundler inlines it, so the server's reported version and this flag cannot drift apart.
+
+Decisions that were not in the brief:
+
+- **Subcommands read the database from `DATABASE_URL` only.** The server still accepts the connection
+  string as its first argument; a subcommand's first argument is the command name.
+- **selftest runs inside one READ ONLY transaction** and calls recall with read logging off, so
+  Postgres itself refuses any write. Each check sits behind a savepoint, so one failure does not turn
+  the later checks into "transaction is aborted".
+- **Embedding settings are now read when used, not when the module loads** (`embedUrl()`,
+  `embedModel()` in `sdk/embed.ts`). That is what lets the tests point the SDK at a stub server on a
+  random port. Still one place.
+- **A backlog row that loses a race is not counted.** The UPDATE only applies while the embedding is
+  still NULL, so two runs at once cannot overwrite each other.
+- **With an empty backlog the embedding service is not contacted,** so the line is `OK ... remaining=0`
+  even when the service is down.
+- **`embed.status` holds the printed line, then a `#` line with the time.** The first line is exactly
+  what was printed.
+- **`--help` was added** (also `-h`, `help`). Before, any unknown first argument was treated as a
+  connection string and recorded as a failed server launch.
+- `src/config.ts` now holds the connection-string check and the state folder, shared by the server and
+  the subcommands.
+
+Verified (2026-12-27, Bun 1.3.14, fresh scratch database on port 55432 with `schema.sql` and
+`06_create_mcp_role.sql`):
+
+- `bunx tsc --noEmit`: no errors. `bun test` at the repo root: 92 pass, 0 fail, with no embedding
+  service running (the backlog tests start their own stub).
+- Removing the forgotten filter from the backlog query makes the "skips a forgotten memory" test fail,
+  so that test is not hollow.
+- The binary, connected as `ltm_mcp`: `selftest` passed all five checks and changed no row counts;
+  as a superuser it failed the DELETE check and exited 1. `embed-backlog` printed
+  `SKIP embedder unreachable remaining=2` (exit 0) with the service unreachable, then
+  `OK embedded=2 failed=0 remaining=0` with it up, leaving the forgotten row unembedded; a bad
+  database address gave `FAIL` and exit 1. `search_memory` then found the backfilled rows.
+
 ## Known gaps (later PRs)
 
 - `install.sh` still does not create the `ltm_mcp` role or wire the MCP server to it, even though the
   README describes that as the default. The installer rewrite fixes this with a generated password.
+- Nothing schedules `embed-backlog` yet; the installer rewrite adds the scheduled job.
 - The installer, `scripts/ollama_embeddings.py` and the docs still name `nomic-embed-text`, while the
   server now defaults to `embeddinggemma` (see "Hardened MCP server" below). The two models produce
   different vector spaces, so they must not be mixed in one database. The installer rewrite has to

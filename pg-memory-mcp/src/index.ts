@@ -12,6 +12,12 @@
  *   query          read-only SELECT
  *   mutate         guarded INSERT / UPDATE / DELETE for corrections
  *
+ * With an argument it is a command-line tool instead (see commands.ts):
+ *
+ *   embed-backlog [--limit N]   embed memories saved while the embedding service was down
+ *   selftest                    read-only health checks
+ *   --version
+ *
  * There is deliberately NO general "run any SQL" tool. The security boundary is the
  * database role this server connects as (see sql/06_create_mcp_role.sql); the guards in
  * guards.ts only reduce the blast radius on top of it.
@@ -26,7 +32,7 @@ import { SOURCES, TYPES } from "../../sdk/vocab";
 import { recordReads } from "../../sdk/reads";
 import { recall } from "../../sdk/recall";
 import { forget } from "../../sdk/forget";
-import { embed, EMBED_MODEL, EMBED_URL } from "../../sdk/embed";
+import { embed, embedModel, embedUrl } from "../../sdk/embed";
 import {
   hasMultipleStatements,
   normalizeSql,
@@ -36,19 +42,41 @@ import {
   isExcludedCwd,
   stampWriter,
 } from "./guards";
+import { checkDatabaseUrl, sanitizeError, STATE_DIR } from "./config";
+import { embedBacklogCommand, selftestCommand, USAGE } from "./commands";
+// Inlined by the bundler at build time, so the binary's version is package.json's version.
+import pkg from "../package.json" with { type: "json" };
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { homedir, hostname } from "node:os";
+import { hostname } from "node:os";
 
 const SERVER_NAME = "longterm-memory";
-const SERVER_VERSION = "2.0.0";
+const SERVER_VERSION: string = pkg.version;
+
+// ── Subcommands ──────────────────────────────────────────────────────────────
+// Handled before anything below runs: a subcommand must not start the MCP server, and
+// must not write the server's status file. With no argument this falls straight through.
+const command = process.argv[2];
+if (command === "--version" || command === "-v") {
+  console.log(SERVER_VERSION);
+  process.exit(0);
+}
+if (command === "--help" || command === "-h" || command === "help") {
+  console.log(USAGE);
+  process.exit(0);
+}
+if (command === "embed-backlog") {
+  process.exit(await embedBacklogCommand(process.argv.slice(3)));
+}
+if (command === "selftest") {
+  process.exit(await selftestCommand());
+}
 
 // ── Self-reported health ─────────────────────────────────────────────────────
 // One line, `STATE ISO-TS DETAIL` (whole seconds), written from INSIDE this process.
 // A bad connection string is a property of THIS process's environment, so no outside
 // check can see it: the process that holds the dependency says whether it works.
 // Never contains credentials: only host:port/database.
-const STATE_DIR = join(homedir(), "Library", "Application Support", "longterm-memory");
 const STATUS_PATH = join(STATE_DIR, "mcp.status");
 
 /**
@@ -142,32 +170,10 @@ const connectionString = process.env.DATABASE_URL || process.argv[2];
 const configSource = process.env.DATABASE_URL ? "env" : "argv";
 const credentialOnArgv = configSource === "argv" && /:[^:@/]+@/.test(process.argv[2] ?? "");
 
-if (!connectionString) {
-  fatalConfig("no connection string (DATABASE_URL unset, no argument)");
-}
-
-// A launcher that fills the value from a template passes the LITERAL text "${SOMETHING}"
-// when the variable behind it is unset. That is a non-empty string, so an "is it set?"
-// check passes, and the mistake only shows up later as a baffling "host not found".
-// Reject the shape at startup instead.
-if (connectionString.includes("${")) {
-  fatalConfig("connection string contains a literal '${' - a template variable was never filled in");
-}
-
 // Never echo the value on failure: an unparseable string can still carry credentials.
-let dbTarget = "";
-try {
-  const u = new URL(connectionString);
-  if (!/^postgres(ql)?:$/.test(u.protocol)) {
-    fatalConfig(`unsupported scheme '${u.protocol}//' - expected postgresql://`);
-  }
-  if (!u.hostname) {
-    fatalConfig("connection string has no host");
-  }
-  dbTarget = `${u.hostname}:${u.port || "5432"}${u.pathname || ""}`;
-} catch {
-  fatalConfig("connection string is not a parseable URL");
-}
+const database = checkDatabaseUrl(connectionString);
+if (!database.ok) fatalConfig(database.reason);
+const dbTarget = database.target;
 
 // Startup probe schedule: immediately, then after 5s and 15s (each attempt also has the
 // 5s connect timeout), so FAIL means Postgres stayed unreachable for about 35s.
@@ -177,11 +183,7 @@ const STATEMENT_TIMEOUT_MS = 30000;
 
 // Bun's client connects lazily and replaces a connection that drops (a Postgres restart,
 // a laptop waking from sleep) on the next query, so there is no pool error to handle.
-const sql = new SQL({ url: connectionString, max: 5, connectionTimeout: 5 });
-
-function sanitizeError(error: unknown): string {
-  return String(error).replace(/password=[^\s&]+/gi, "password=***").replace(/:[^@]+@/g, ":***@");
-}
+const sql = new SQL({ url: database.url, max: 5, connectionTimeout: 5 });
 
 const machine = process.env.LTM_MACHINE || hostname().split(".")[0]!.toLowerCase();
 
@@ -522,7 +524,7 @@ process.on("SIGTERM", shutdown);
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error(`${SERVER_NAME}: running on stdio (database ${dbTarget}, src=${configSource}; embeddings ${EMBED_MODEL} at ${EMBED_URL})`);
+  console.error(`${SERVER_NAME}: running on stdio (database ${dbTarget}, src=${configSource}; embeddings ${embedModel()} at ${embedUrl()})`);
   if (credentialOnArgv) {
     console.error(
       `${SERVER_NAME}: WARNING - the connection string arrived as a command-line argument and` +
