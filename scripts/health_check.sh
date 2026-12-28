@@ -58,7 +58,7 @@ if [ "$TABLES_CHECK" -eq 3 ]; then
     echo -e "${GREEN}✅ All present${NC}"
 else
     echo -e "${RED}❌ Missing tables (found $TABLES_CHECK/3)${NC}"
-    echo "   Run: psql -f sql/02_create_tables.sql"
+    echo "   Run: psql -v ON_ERROR_STOP=1 -f sql/schema.sql"
     exit 1
 fi
 

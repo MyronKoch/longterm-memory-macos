@@ -23,14 +23,21 @@ ALTER ROLE ltm_mcp NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT;
 -- CONNECT on a DIFFERENT database that happened to share it. Run with: psql -d <yourdb> -f this
 REVOKE ALL PRIVILEGES ON DATABASE :"DBNAME" FROM ltm_mcp;
 REVOKE ALL PRIVILEGES ON SCHEMA public FROM ltm_mcp;
-REVOKE ALL PRIVILEGES ON entities, observations, observations_archive, all_observations FROM ltm_mcp;
-REVOKE ALL PRIVILEGES ON SEQUENCE entities_id_seq, observations_id_seq FROM ltm_mcp;
+REVOKE ALL PRIVILEGES ON entities, observations, observations_archive, all_observations,
+    entity_aliases, observation_reads, schema_version,
+    vocab_source, vocab_type, vocab_source_legacy_map, vocab_type_legacy_map FROM ltm_mcp;
+REVOKE ALL PRIVILEGES ON SEQUENCE entities_id_seq, observations_id_seq, observation_reads_id_seq FROM ltm_mcp;
 
 GRANT CONNECT ON DATABASE :"DBNAME" TO ltm_mcp;
 GRANT USAGE ON SCHEMA public TO ltm_mcp;
 GRANT SELECT, INSERT, UPDATE ON entities, observations, observations_archive TO ltm_mcp;
 GRANT SELECT ON all_observations TO ltm_mcp;
-GRANT USAGE, SELECT ON SEQUENCE entities_id_seq, observations_id_seq TO ltm_mcp;
+-- Read-only lookups remember() needs: aliases, the controlled vocabulary, the ledger.
+GRANT SELECT ON entity_aliases, schema_version,
+    vocab_source, vocab_type, vocab_source_legacy_map, vocab_type_legacy_map TO ltm_mcp;
+-- The read log is append-only for the server: it records which memories were shown.
+GRANT SELECT, INSERT ON observation_reads TO ltm_mcp;
+GRANT USAGE, SELECT ON SEQUENCE entities_id_seq, observations_id_seq, observation_reads_id_seq TO ltm_mcp;
 
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM ltm_mcp;
 
