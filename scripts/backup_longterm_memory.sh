@@ -10,12 +10,18 @@ DB_NAME="${LONGTERM_MEMORY_DB:-longterm_memory}"
 DB_USER="${LONGTERM_MEMORY_USER:-$(whoami)}"
 DB_HOST="${LONGTERM_MEMORY_HOST:-localhost}"
 DB_PORT="${LONGTERM_MEMORY_PORT:-5432}"
-BACKUP_DIR="${LONGTERM_MEMORY_BACKUP_DIR:-$HOME/Documents/longterm-memory-backups}"
+# Not ~/Documents: macOS privacy controls silently stop background jobs from writing there.
+BACKUP_DIR="${LONGTERM_MEMORY_BACKUP_DIR:-$HOME/Library/Application Support/longterm-memory/backups}"
+RETENTION_DAYS="${LONGTERM_MEMORY_RETENTION_DAYS:-14}"
 DATE=$(date +%Y%m%d_%H%M%S)
 BACKUP_FILE="longterm_memory_backup_${DATE}"
 
 # Find pg_dump (try common locations)
-if command -v pg_dump &> /dev/null; then
+# Homebrew's postgresql@17 is keg-only: its tools are NOT on the default PATH, and a
+# LaunchAgent has almost no PATH at all. Prefer the exact keg path, then fall back.
+if [ -x "/opt/homebrew/opt/postgresql@17/bin/pg_dump" ]; then
+    PG_DUMP="/opt/homebrew/opt/postgresql@17/bin/pg_dump"
+elif command -v pg_dump &> /dev/null; then
     PG_DUMP=$(command -v pg_dump)
 elif [ -f "/opt/homebrew/bin/pg_dump" ]; then
     PG_DUMP="/opt/homebrew/bin/pg_dump"
@@ -41,7 +47,7 @@ echo "   Backup dir: $BACKUP_DIR"
     -U "$DB_USER" \
     -d "$DB_NAME" \
     -F custom \
-    -f "$BACKUP_DIR/${BACKUP_FILE}.backup" 2>/dev/null
+    -f "$BACKUP_DIR/${BACKUP_FILE}.backup"
 
 # Also create SQL dump for portability
 "$PG_DUMP" \
@@ -49,7 +55,7 @@ echo "   Backup dir: $BACKUP_DIR"
     -p "$DB_PORT" \
     -U "$DB_USER" \
     -d "$DB_NAME" \
-    -f "$BACKUP_DIR/${BACKUP_FILE}.sql" 2>/dev/null
+    -f "$BACKUP_DIR/${BACKUP_FILE}.sql"
 
 # Compress SQL dump
 gzip -9 "$BACKUP_DIR/${BACKUP_FILE}.sql"
@@ -64,9 +70,9 @@ echo "   📄 SQL format: ${BACKUP_FILE}.sql.gz ($SQL_SIZE)"
 
 # Cleanup old backups (keep last 7 days)
 echo "🧹 Cleaning up old backups..."
-OLD_COUNT=$(find "$BACKUP_DIR" -name "longterm_memory_backup_*.backup" -mtime +7 | wc -l | tr -d ' ')
-find "$BACKUP_DIR" -name "longterm_memory_backup_*.backup" -mtime +7 -delete
-find "$BACKUP_DIR" -name "longterm_memory_backup_*.sql.gz" -mtime +7 -delete
+OLD_COUNT=$(find "$BACKUP_DIR" -name "longterm_memory_backup_*.backup" -mtime +$RETENTION_DAYS | wc -l | tr -d ' ')
+find "$BACKUP_DIR" -name "longterm_memory_backup_*.backup" -mtime +$RETENTION_DAYS -delete
+find "$BACKUP_DIR" -name "longterm_memory_backup_*.sql.gz" -mtime +$RETENTION_DAYS -delete
 
 if [ "$OLD_COUNT" -gt 0 ]; then
     echo "   Deleted $OLD_COUNT old backup(s)"
