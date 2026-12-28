@@ -44,9 +44,91 @@ Running notes for the v4 rebuild: what was decided along the way, and what a rev
   test runs in a transaction that is rolled back.
 - Upstream `remember()`, run as `ltm_mcp`, wrote a memory and created its entity.
 
+## Hardened MCP server (pg-memory-mcp + sdk/)
+
+The server was replaced by a port of the upstream hardened server, and the upstream SDK now lives in
+`sdk/`. The server is the only thing that writes memories, and it does so through `sdk/remember.ts`.
+
+- **Runs under Bun, ships as one binary.** `bun run build` in `pg-memory-mcp/` compiles
+  `dist/longterm-memory-mcp` (about 64 MB, not committed). The `pg` package is gone: every database
+  call uses Bun's built-in SQL client.
+- **Five tools:** `remember`, `search_memory`, `forget`, `query`, `mutate`. The general `sql` tool was
+  dropped; nothing in the server can run schema statements.
+  - `search_memory` wraps `sdk/recall.ts` and returns id, entity, text, type, importance, created_at
+    and similarity. If the embedding service does not answer, it says so in a `warning` instead of
+    returning a confident empty list, and reports similarity as null.
+  - `forget` never deletes (the `ltm_mcp` role cannot). It sets `metadata.forgotten`, `forgotten_at`
+    and `forgotten_reason`, and `recall()` leaves those rows out. `query` still sees them.
+  - `mutate` refuses `INSERT INTO observations`, a write with no WHERE, and more than one statement.
+- **Embedding service is configured in one file,** `sdk/embed.ts`: `LTM_EMBED_URL` (default Ollama's
+  OpenAI-compatible endpoint, `http://127.0.0.1:11434/v1/embeddings`) and `LTM_EMBED_MODEL` (default
+  `embeddinggemma`). Both the write and the search import it, and the configured model name is stored
+  in `observations.embedding_model`. Anything that is not exactly 768 finite numbers is treated as "no
+  embedding".
+- **Health file** is `~/Library/Application Support/longterm-memory/mcp.status` (`OK` or `FAIL`, a
+  timestamp, host:port/database, never credentials), with `mcp.fail.log` beside it.
+- **Excluded folders** come from `LTM_EXCLUDED_FOLDERS` (colon-separated, default empty).
+- **`LTM_MACHINE`** replaces the upstream machine variable; the default is the short hostname.
+
+Decisions that were not in the brief:
+
+- **Forgetting clears `content_hash`.** `remember()` returns the existing row when the same text is
+  saved twice. Without clearing the hash, a user who forgot a fact and later stated it again would get
+  the hidden row back and the fact would stay invisible. Tested in `sdk/forget.test.ts`.
+- **Database tests are opt-in.** Upstream tests default to the live database on port 5432 and rely on
+  rollback. Here they run only when `LTM_PG_DATABASE` is set (`sdk/testdb.ts`) and otherwise skip with
+  a printed reason, so `bun test` on a user's machine can never touch their memories.
+- **One statement, one reserved connection.** `query` and `mutate` reserve a connection and send
+  `BEGIN` / `COMMIT` themselves (read-only for `query`, enforced by Postgres), with a 30 second
+  `SET LOCAL statement_timeout`. An SQL error inside the transaction was verified to come back as a
+  normal error on Bun 1.3.14.
+- **No pool error handler.** Upstream needed one because an idle connection dying crashed the process.
+  Bun's client reconnects on the next query; verified by terminating the server's backends mid-session.
+- **Parent-process lookup (`ps`) removed.** It only decorated the failure log. Writer stamping never
+  used it: `writer_id` is `mcp:<name of the folder the server runs in>`, as upstream. The failure log
+  keeps the pid and parent pid. Under Claude Desktop the working folder is whatever the app starts
+  the extension in, so the stamp there says little; a caller-supplied `writer_id` is still kept only
+  as `claimed_writer_id`.
+- **Legacy source names trimmed.** `sdk/vocab.ts` keeps the eight types, the four sources and the
+  general type synonyms (so a model that sends "preference" or "fact" is normalized, not refused).
+  The source synonyms that only described one long-running install were removed.
+- **`created_at` in `search_memory` is printed as local wall-clock time with no zone.** The column is
+  `timestamp without time zone`, and Bun returns it as a Date built as if it were UTC, so an ISO string
+  with "Z" would be hours off.
+- **`isDDLBlocked` is kept but unused.** With no `sql` tool nothing calls it. It stays with its tests
+  because they are the regression tests for the comment-welding bypass that every other guard relies on.
+- **`pg-memory-mcp` test script is `bun test ./src ../sdk`,** not plain `bun test`. A `bunfig.toml`
+  with `[test] root = ".."` was tried first so that plain `bun test` would cover the SDK, but with a
+  root set Bun 1.3.14 skips the tests under the current folder. `bun test` at the repo root runs
+  everything.
+
+Could not do, or left alone:
+
+- `recall()` still accepts `includeArchive`, but the `all_observations` view in `schema.sql` has no
+  type, importance, tags or metadata columns, so that option fails against this schema. The server
+  never uses it.
+- CI (`.github/workflows/ci.yml`) was not changed. Its guards job still passes as written; it does not
+  run the SDK database suites or the binary smoke test.
+
+Verified (2026-12-27, Bun 1.3.14, throwaway cluster on port 55432, embeddings from a local
+embeddinggemma-300m):
+
+- `bunx tsc --noEmit` in `pg-memory-mcp/`: no errors.
+- `bun test` at the repo root: 79 pass, 0 fail (32 guard tests, 47 SDK tests, 21 of them against the
+  database). With no `LTM_PG_DATABASE`: 58 pass, 21 skipped.
+- The compiled binary over stdio, connected as `ltm_mcp`: `tools/list` returns exactly the five tools;
+  `remember` stored and embedded a fact; `search_memory` found it from a paraphrase (similarity 0.63);
+  a `DELETE` through `mutate` was refused by the database ("permission denied"); `forget` hid the row
+  from `search_memory` while `query` showed it still present and flagged.
+
 ## Known gaps (later PRs)
 
 - `install.sh` still does not create the `ltm_mcp` role or wire the MCP server to it, even though the
   README describes that as the default. The installer rewrite fixes this with a generated password.
-- The MCP server in this repo still has only query / mutate / sql. The upstream `remember` tool and
-  its guards come next.
+- The installer, `scripts/ollama_embeddings.py` and the docs still name `nomic-embed-text`, while the
+  server now defaults to `embeddinggemma` (see "Hardened MCP server" below). The two models produce
+  different vector spaces, so they must not be mixed in one database. The installer rewrite has to
+  pick one model for both the server and the backfill.
+- README, AGENT.md, docs/ and `config/claude_desktop_config.json` still describe the old server
+  (`uvx postgres-mcp`, or the query / mutate / sql tools). They are updated with the installer and
+  the Desktop Extension packaging.
