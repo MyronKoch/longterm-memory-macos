@@ -26,8 +26,19 @@ export function embedModel(): string {
   return process.env.LTM_EMBED_MODEL || DEFAULT_EMBED_MODEL;
 }
 export const EMBED_DIM = 768;
-/** A write or a search must not hang on a model that is still loading or not running. */
-export const EMBED_TIMEOUT_MS = 3000;
+/**
+ * How long one embedding call may take, in milliseconds (LTM_EMBED_TIMEOUT_MS, default
+ * 20000). Long enough for a COLD load: Ollama unloads an idle model after about five
+ * minutes, and on an 8 GB Mac the next call has to read it back from disk first. With
+ * the old 3 s limit that reload timed out, so search quietly fell back to keywords and
+ * saves waited for the hourly catch-up. A service that is not running at all still
+ * fails at once (connection refused), so this wait only applies when something answers.
+ */
+export const DEFAULT_EMBED_TIMEOUT_MS = 20000;
+export function embedTimeoutMs(): number {
+  const n = Number(process.env.LTM_EMBED_TIMEOUT_MS);
+  return Number.isFinite(n) && n >= 1000 ? Math.floor(n) : DEFAULT_EMBED_TIMEOUT_MS;
+}
 
 /**
  * Embed one text. Returns exactly EMBED_DIM numbers, or null.
@@ -43,13 +54,16 @@ export async function embed(text: string): Promise<number[] | null> {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ input: text, model: embedModel() }),
-      signal: AbortSignal.timeout(EMBED_TIMEOUT_MS),
+      signal: AbortSignal.timeout(embedTimeoutMs()),
     });
     if (!r.ok) return null;
+    // SAFETY: only the optional path data[0].embedding is read, every step optional-chained,
+    // and its value stays `unknown` until the checks below prove it is 768 finite numbers.
     const j = (await r.json()) as { data?: Array<{ embedding?: unknown }> };
     const v = j?.data?.[0]?.embedding;
     if (!Array.isArray(v) || v.length !== EMBED_DIM) return null;
     if (!v.every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+    // SAFETY: the two checks above proved v is an array of exactly EMBED_DIM finite numbers.
     return v as number[];
   } catch {
     return null;
