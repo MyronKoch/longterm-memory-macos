@@ -63,7 +63,11 @@ check_mac() {
     [ "$major" -ge 14 ] || fail "macOS 14 or newer is needed; this Mac has $(sw_vers -productVersion)"
     local free_gb; free_gb="$(df -g "$HOME" | awk 'NR==2 {print $4}')"
     [ "$free_gb" -ge 10 ] || fail "at least 10 GB of free disk space is needed; there is ${free_gb} GB"
-    ok "macOS $(sw_vers -productVersion), Apple silicon, ${free_gb} GB free"
+    # 8 GB is enough: the measured idle cost is about 200 MB (database plus memory server);
+    # expect about 1.2 GB more while the search model is loaded (not yet measured; it unloads when idle).
+    local ram_gb; ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+    [ "$ram_gb" -ge 8 ] || fail "at least 8 GB of memory (RAM) is needed; this Mac has ${ram_gb} GB"
+    ok "macOS $(sw_vers -productVersion), Apple silicon, ${ram_gb} GB memory, ${free_gb} GB free"
 }
 
 check_homebrew() {
